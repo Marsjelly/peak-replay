@@ -1,0 +1,6 @@
+{
+  "name": "山跡 TrailReel 3D",
+  "description": "免費開源 3D 登山 GPX 軌跡影片產生器，支援 360 度環繞運鏡、山頭山屋地標與沿途照片彈出展示，直式 9:16 影片即時預覽與輸出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
