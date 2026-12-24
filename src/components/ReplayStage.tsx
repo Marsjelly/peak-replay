@@ -191,8 +191,22 @@ function waitForMapSettled(map: MapLibreMap, timeoutMs: number, signal?: AbortSi
   });
 }
 
-/** Wait for MapLibre to finish painting the current WebGL frame into its drawing buffer */
-function waitForNextRender(map: MapLibreMap, signal?: AbortSignal): Promise<void> {
+function isIosOrSafari(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent;
+  const isIOS =
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
+  return isIOS || isSafari;
+}
+
+/** Wait for MapLibre to paint the current WebGL frame and optionally invoke a synchronous capture callback before buffer swap */
+function waitForNextRender(
+  map: MapLibreMap,
+  signal?: AbortSignal,
+  onPainted?: () => void
+): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException('Export cancelled', 'AbortError'));
@@ -205,6 +219,9 @@ function waitForNextRender(map: MapLibreMap, signal?: AbortSignal): Promise<void
       window.clearTimeout(timer);
       map.off('render', onRender);
       signal?.removeEventListener('abort', onAbort);
+      if (onPainted) {
+        onPainted();
+      }
       resolve();
     };
     const onRender = () => finish();
@@ -215,7 +232,7 @@ function waitForNextRender(map: MapLibreMap, signal?: AbortSignal): Promise<void
       map.off('render', onRender);
       reject(new DOMException('Export cancelled', 'AbortError'));
     };
-    const timer = window.setTimeout(finish, 120);
+    const timer = window.setTimeout(finish, 140);
     map.once('render', onRender);
     map.triggerRepaint();
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -492,6 +509,8 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       const initialCfg = propsRef.current.config;
       const initialFrame = propsRef.current.frame;
 
+      const mobileSafari = isIosOrSafari();
+
       const map = new MapLibreMap({
         container,
         style: createTerrainStyle(initialCfg.basemap, initialCfg.terrainExaggeration),
@@ -503,10 +522,13 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
         attributionControl: false,
         interactive: false,
         pixelRatio:
-          initialCfg.previewQuality === 'fast' ? 1 : Math.min(2, window.devicePixelRatio || 1),
+          initialCfg.previewQuality === 'fast' || mobileSafari
+            ? 1
+            : Math.min(2, window.devicePixelRatio || 1),
         canvasContextAttributes: {
-          preserveDrawingBuffer: true,
-          antialias: true,
+          // Avoid MSAA & persistent VRAM buffer on iOS Safari which triggers black WebGL terrain screens
+          preserveDrawingBuffer: !mobileSafari,
+          antialias: false,
         },
       });
 
@@ -678,9 +700,10 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           const bitrate = curCfg.exportResolution === '1080p' ? 10_000_000 : 6_500_000;
           const prevPixelRatio = map.getPixelRatio();
 
-          // Temporarily boost WebGL pixelRatio so captured terrain is crisp at 720p/1080p
+          // Temporarily boost WebGL pixelRatio so captured terrain is crisp while respecting iOS WebGL memory caps
           const containerW = Math.max(1, map.getContainer().clientWidth);
-          const neededRatio = Math.min(3, Math.max(1.8, exportW / containerW));
+          const maxSafeRatio = isIosOrSafari() ? 2 : 3;
+          const neededRatio = Math.min(maxSafeRatio, Math.max(1.5, exportW / containerW));
           if (typeof map.setPixelRatio === 'function') {
             map.setPixelRatio(neededRatio);
             map.resize();
@@ -787,17 +810,17 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                   applyFrameToMap(map, evalFrame, curCfg);
                   await sourceSyncPromise;
 
-                  // Wait for WebGL to finish painting this exact frame
-                  await waitForNextRender(map, signal);
-
-                  // If a new tile entered view while orbiting, wait briefly for crisp tile fill
-                  // (Because WebCodecs timestamps are deterministic, waiting here NEVER causes video stutter!)
+                  // If a new tile entered view while orbiting, wait briefly before capturing
                   if (!map.areTilesLoaded() && frameIdx % 3 === 0) {
                     await waitForMapSettled(map, 220, signal);
-                    await waitForNextRender(map, signal);
                   }
 
-                  renderCompositeFrame(evalFrame);
+                  // Capture WebGL canvas synchronously inside MapLibre's render event
+                  // (Works reliably even when preserveDrawingBuffer is false on iPhone Safari!)
+                  await waitForNextRender(map, signal, () => {
+                    renderCompositeFrame(evalFrame);
+                  });
+
                   await mp4Encoder.addFrame(recordCanvas, frameIdx);
 
                   if (frameIdx % 4 === 0 || frameIdx === totalFrames) {
@@ -860,8 +883,9 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               const tSec = Math.min(totalDurationSec, frameIdx / fps);
               const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
               applyFrameToMap(map, evalFrame, curCfg);
-              await waitForNextRender(map, signal);
-              renderCompositeFrame(evalFrame);
+              await waitForNextRender(map, signal, () => {
+                renderCompositeFrame(evalFrame);
+              });
 
               if (frameIdx % 4 === 0 || frameIdx === totalFrames) {
                 onProgress({
@@ -904,9 +928,9 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
 
     return (
       <div className="relative flex items-center justify-center w-full h-full min-h-0">
-        {/* 9:16 Portrait Phone Viewport Container */}
+        {/* 9:16 Portrait Phone Viewport Container with explicit non-zero mobile dimensions for iOS Safari */}
         <div
-          className={`relative aspect-[9/16] h-full max-h-[calc(100vh-176px)] max-w-full rounded-[22px] overflow-hidden bg-[#0b1016] border border-[#262E36] shadow-[0_24px_80px_rgba(0,0,0,0.65)] ${
+          className={`relative w-[min(86vw,340px)] aspect-[9/16] lg:w-auto lg:h-full lg:max-h-[calc(100vh-176px)] max-w-full rounded-[22px] overflow-hidden bg-[#0b1016] border border-[#262E36] shadow-[0_24px_80px_rgba(0,0,0,0.65)] ${
             isPickingLandmark ? 'cursor-crosshair ring-2 ring-amber-500/80' : ''
           }`}
         >

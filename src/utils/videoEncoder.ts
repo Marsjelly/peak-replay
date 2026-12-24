@@ -21,13 +21,14 @@ export async function createDeterministicMp4Encoder(options: {
   const height = options.height - (options.height % 2);
   const { fps, bitrate } = options;
 
-  // Probe H.264 profiles supported by the browser (Level 4.2 supports up to 1080x1920@30fps)
+  // Prefer Baseline / Constrained Baseline profiles first!
+  // Baseline strictly forbids B-frames, preventing out-of-order PTS corruption on iOS/Safari VideoToolbox + mp4-muxer.
   const codecCandidates = [
-    'avc1.64002a', // High Profile Level 4.2
-    'avc1.4d002a', // Main Profile Level 4.2
-    'avc1.42002a', // Baseline Level 4.2
-    'avc1.4d001f', // Main Profile Level 3.1
-    'avc1.42E01E', // Baseline Level 3.0
+    'avc1.42E02A', // Constrained Baseline Level 4.2 (supports up to 1080x1920@30fps, zero B-frames)
+    'avc1.42002A', // Baseline Level 4.2
+    'avc1.42E028', // Constrained Baseline Level 4.0
+    'avc1.42001F', // Baseline Level 3.1 (720p)
+    'avc1.4d002a', // Main Profile Level 4.2 fallback
   ];
 
   let chosenConfig: VideoEncoderConfig | null = null;
@@ -39,12 +40,19 @@ export async function createDeterministicMp4Encoder(options: {
       height,
       bitrate,
       framerate: fps,
-      latencyMode: 'quality',
+      // 'realtime' discourages frame reordering / B-frames on Apple VideoToolbox while maintaining clean bitrate
+      latencyMode: 'realtime',
+      // Explicit AVCC format required by mp4-muxer (Safari may otherwise emit Annex-B or break SPS/PPS)
+      avc: { format: 'avc' },
     };
     try {
       const support = await VideoEncoder.isConfigSupported(candidate);
       if (support.supported) {
-        chosenConfig = support.config ?? candidate;
+        chosenConfig = {
+          ...(support.config ?? candidate),
+          avc: { format: 'avc' },
+          latencyMode: 'realtime',
+        };
         break;
       }
     } catch {
@@ -66,12 +74,17 @@ export async function createDeterministicMp4Encoder(options: {
       frameRate: fps,
     },
     fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
   });
 
   let encoderError: Error | null = null;
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
-      muxer.addVideoChunk(chunk, meta);
+      try {
+        muxer.addVideoChunk(chunk, meta);
+      } catch (err) {
+        encoderError = err instanceof Error ? err : new Error(String(err));
+      }
     },
     error: (err) => {
       encoderError = err instanceof Error ? err : new Error(String(err));
@@ -91,8 +104,8 @@ export async function createDeterministicMp4Encoder(options: {
         throw new Error('影片編碼器已關閉');
       }
 
-      // Apply gentle backpressure so memory never spikes on long 1080p renders
-      while (encoder.encodeQueueSize > 8) {
+      // Apply gentle backpressure so memory stays low on iPhone Safari
+      while (encoder.encodeQueueSize > 6) {
         await new Promise((r) => window.setTimeout(r, 8));
         if (encoderError) throw encoderError;
       }
