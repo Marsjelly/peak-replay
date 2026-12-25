@@ -232,7 +232,9 @@ function waitForNextRender(
       map.off('render', onRender);
       reject(new DOMException('Export cancelled', 'AbortError'));
     };
-    const timer = window.setTimeout(finish, 140);
+    // Allow generous render time (1.8s) so warm/throttled mobile GPUs never time out early
+    // and capture a duplicate stale frame during deterministic offline export.
+    const timer = window.setTimeout(finish, 1800);
     map.once('render', onRender);
     map.triggerRepaint();
     signal?.addEventListener('abort', onAbort, { once: true });

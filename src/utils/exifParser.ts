@@ -168,6 +168,7 @@ export async function parseUploadedPhotos(
         fileName: file.name,
         caption: '',
         url,
+        blob: file,
         imageEl,
         width: imageEl?.naturalWidth || 1200,
         height: imageEl?.naturalHeight || 900,

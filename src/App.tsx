@@ -23,6 +23,11 @@ import {
 } from './utils/timelineEngine';
 import { acquireScreenWakeLock } from './utils/wakeLock';
 import {
+  clearWorkspaceFromDb,
+  loadWorkspaceFromDb,
+  saveWorkspaceToDb,
+} from './utils/workspaceStorage';
+import {
   ReplayStage,
   type ExportProgressInfo,
   type ExportResult,
@@ -100,21 +105,52 @@ export default function App() {
 
   const stageRef = useRef<ReplayStageHandle | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const workspaceHydratedRef = useRef(false);
 
-  // Load built-in demo photos on mount
+  // Restore saved GPX + uploaded photos + landmarks from IndexedDB on mount (fallback to built-in Yushan demo)
   useEffect(() => {
     let active = true;
-    createDemoPhotos(track).then((demoPhotos) => {
-      if (active) {
-        setPhotos(demoPhotos);
+    (async () => {
+      const saved = await loadWorkspaceFromDb();
+      if (!active) return;
+
+      if (saved) {
+        setTrack(saved.track);
+        setLandmarks(saved.landmarks);
+        setPhotos(saved.photos);
+      } else {
+        const demoPhotos = await createDemoPhotos(track);
+        if (active) {
+          setPhotos(demoPhotos);
+        }
       }
-    });
+      if (active) {
+        workspaceHydratedRef.current = true;
+      }
+    })();
+
     return () => {
       active = false;
     };
-    // Run only once for initial demo track
+    // Run only once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Auto-persist imported GPX track, uploaded photos, and landmarks to IndexedDB whenever edited
+  useEffect(() => {
+    if (!workspaceHydratedRef.current) return;
+    const hasCustomData = !track.isDemo || photos.some((p) => !p.id.startsWith('demo-photo-'));
+
+    const timer = window.setTimeout(() => {
+      if (hasCustomData) {
+        void saveWorkspaceToDb(track, photos, landmarks);
+      } else {
+        void clearWorkspaceFromDb();
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [track, photos, landmarks]);
 
   // Persist user preferences to localStorage
   useEffect(() => {
@@ -125,7 +161,9 @@ export default function App() {
         basemap: config.basemap,
         terrainExaggeration: config.terrainExaggeration,
         cameraPitch: config.cameraPitch,
+        cameraZoom: config.cameraZoom,
         orbitTurns: config.orbitTurns,
+        startBearing: config.startBearing,
         previewQuality: config.previewQuality,
         exportResolution: config.exportResolution,
         showTitleHud: config.showTitleHud,
@@ -312,6 +350,7 @@ export default function App() {
     setIsPlaying(false);
     setUploadError(null);
     setOsmError(null);
+    await clearWorkspaceFromDb();
     const demoTrack = createDemoTrack();
     setTrack(demoTrack);
     setLandmarks(DEMO_LANDMARKS);

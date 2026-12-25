@@ -1,7 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Download, Film, X, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import { Download, Film, X, CheckCircle2, AlertCircle, Loader2, Share2 } from 'lucide-react';
 import type { ExportResolution, ReplayConfig, TimeBudgetInfo, TrackData } from '../types/trail';
 import type { ExportProgressInfo, ExportResult } from './ReplayStage';
+
+function isIosBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent;
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -35,30 +44,89 @@ export function ExportModal({
   onClose,
 }: ExportModalProps) {
   const [previewVideoUrl, setPreviewVideoUrl] = useState<string | null>(null);
+  const [videoCanPlay, setVideoCanPlay] = useState(false);
+  const [videoPreviewUnavailable, setVideoPreviewUnavailable] = useState(false);
+  const [canNativeShare, setCanNativeShare] = useState(false);
+
+  const buildFileName = () => {
+    const safeName = track.name.replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40) || 'trail_3d';
+    const ext = exportResult?.extension ?? 'mp4';
+    return `${safeName}_3d_replay_${config.exportResolution}.${ext}`;
+  };
 
   useEffect(() => {
+    setVideoCanPlay(false);
+    setVideoPreviewUnavailable(false);
+    setCanNativeShare(false);
+
     if (!exportResult) {
       setPreviewVideoUrl(null);
       return;
     }
+
     const url = URL.createObjectURL(exportResult.blob);
     setPreviewVideoUrl(url);
+
+    // Check if native file sharing (e.g. iOS Share Sheet -> Save Video to Photos) is available
+    try {
+      const shareFile = new File([exportResult.blob], buildFileName(), {
+        type: exportResult.mimeType || 'video/mp4',
+      });
+      if (
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof navigator.canShare === 'function' &&
+        navigator.canShare({ files: [shareFile] })
+      ) {
+        setCanNativeShare(true);
+      }
+    } catch {
+      setCanNativeShare(false);
+    }
+
     return () => {
       URL.revokeObjectURL(url);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exportResult]);
+
+  // iOS Safari AVPlayer often refuses to play in-memory blob: MP4 URLs and displays a broken play button.
+  // If metadata does not load quickly on iOS, replace the broken player with a clear guidance card.
+  useEffect(() => {
+    if (!previewVideoUrl || videoCanPlay || videoPreviewUnavailable || !isIosBrowser()) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setVideoPreviewUnavailable(true);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [previewVideoUrl, videoCanPlay, videoPreviewUnavailable]);
 
   if (!isOpen) return null;
 
   const triggerDownload = () => {
     if (!exportResult || !previewVideoUrl) return;
-    const safeName = track.name.replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40) || 'trail_3d';
     const a = document.createElement('a');
     a.href = previewVideoUrl;
-    a.download = `${safeName}_3d_replay_${config.exportResolution}.${exportResult.extension}`;
+    a.download = buildFileName();
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+  };
+
+  const triggerNativeShare = async () => {
+    if (!exportResult) return;
+    try {
+      const shareFile = new File([exportResult.blob], buildFileName(), {
+        type: exportResult.mimeType || 'video/mp4',
+      });
+      await navigator.share({
+        files: [shareFile],
+        title: track.name,
+      });
+    } catch {
+      // User cancelled share sheet
+    }
   };
 
   const fileSizeMb = exportResult
@@ -242,25 +310,43 @@ export function ExportModal({
                 </div>
               </div>
 
-              {previewVideoUrl && (
+              {previewVideoUrl && !videoPreviewUnavailable ? (
                 <div className="flex justify-center bg-[#0E1114] rounded-xl p-2 border border-[#262E36]">
                   <video
                     src={previewVideoUrl}
                     controls
                     playsInline
+                    preload="metadata"
+                    onLoadedMetadata={() => setVideoCanPlay(true)}
+                    onCanPlay={() => setVideoCanPlay(true)}
+                    onError={() => setVideoPreviewUnavailable(true)}
                     className="max-h-[320px] rounded-lg aspect-[9/16] bg-black"
                   />
                 </div>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-[#0E1114] border border-[#262E36] text-xs text-[#94A3B8] leading-relaxed">
+                  影片檔案已完整產生。iPhone Safari 內建播放器不支援直接預覽網頁暫存的 MP4，請點下方「分享 / 存到相簿」或開啟已下載的檔案即可正常播放。
+                </div>
               )}
 
-              <div className="flex items-center justify-end gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={onClose}
-                  className="px-4 py-2 text-xs font-medium text-[#94A3B8] hover:text-[#E6EDF3] transition-colors cursor-pointer"
+                  className="px-3.5 py-2 text-xs font-medium text-[#94A3B8] hover:text-[#E6EDF3] transition-colors cursor-pointer"
                 >
                   返回編輯
                 </button>
+                {canNativeShare && (
+                  <button
+                    type="button"
+                    onClick={() => void triggerNativeShare()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#E6EDF3] bg-[#1C232A] hover:bg-[#26303A] border border-[#34404C] rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    分享 / 存到相簿
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={triggerDownload}

@@ -33,31 +33,37 @@ export async function createDeterministicMp4Encoder(options: {
 
   let chosenConfig: VideoEncoderConfig | null = null;
 
+  // Prefer offline 'quality' mode with Constrained Baseline (strictly zero B-frames by H.264 spec)
+  // so mobile hardware encoders don't drop or jitter frames under irregular offline render pacing.
+  const latencyModes: LatencyMode[] = ['quality', 'realtime'];
+
   for (const codec of codecCandidates) {
-    const candidate: VideoEncoderConfig = {
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      // 'realtime' discourages frame reordering / B-frames on Apple VideoToolbox while maintaining clean bitrate
-      latencyMode: 'realtime',
-      // Explicit AVCC format required by mp4-muxer (Safari may otherwise emit Annex-B or break SPS/PPS)
-      avc: { format: 'avc' },
-    };
-    try {
-      const support = await VideoEncoder.isConfigSupported(candidate);
-      if (support.supported) {
-        chosenConfig = {
-          ...(support.config ?? candidate),
-          avc: { format: 'avc' },
-          latencyMode: 'realtime',
-        };
-        break;
+    for (const latencyMode of latencyModes) {
+      const candidate: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode,
+        // Explicit AVCC format required by mp4-muxer (Safari may otherwise emit Annex-B or break SPS/PPS)
+        avc: { format: 'avc' },
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(candidate);
+        if (support.supported) {
+          chosenConfig = {
+            ...(support.config ?? candidate),
+            avc: { format: 'avc' },
+            latencyMode,
+          };
+          break;
+        }
+      } catch {
+        // Try next profile/mode
       }
-    } catch {
-      // Try next profile
     }
+    if (chosenConfig) break;
   }
 
   if (!chosenConfig) {
@@ -104,8 +110,8 @@ export async function createDeterministicMp4Encoder(options: {
         throw new Error('影片編碼器已關閉');
       }
 
-      // Apply gentle backpressure so memory stays low on iPhone Safari
-      while (encoder.encodeQueueSize > 6) {
+      // Apply steady backpressure so mobile hardware encoders never overflow or drop frames
+      while (encoder.encodeQueueSize > 4) {
         await new Promise((r) => window.setTimeout(r, 8));
         if (encoderError) throw encoderError;
       }

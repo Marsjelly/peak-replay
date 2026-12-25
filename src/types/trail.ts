@@ -41,6 +41,8 @@ export interface PhotoItem {
   fileName: string;
   caption: string;
   url: string;
+  /** Original uploaded binary Blob retained for IndexedDB reload persistence */
+  blob?: Blob;
   imageEl: HTMLImageElement | null;
   width: number;
   height: number;
