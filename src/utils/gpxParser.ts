@@ -410,7 +410,7 @@ function getSmoothedCameraSamples(track: TrackData): Array<{ lon: number; lat: n
   const cached = smoothedCameraCache.get(track);
   if (cached) return cached;
 
-  const sampleCount = 400;
+  const sampleCount = 1000;
   const raw: Array<{ lon: number; lat: number }> = new Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) {
     const p = i / (sampleCount - 1);
@@ -418,9 +418,10 @@ function getSmoothedCameraSamples(track: TrackData): Array<{ lon: number; lat: n
     raw[i] = { lon: pt.lon, lat: pt.lat };
   }
 
-  // Gaussian kernel with sigma = 3.2% of total route progress (~2s visual smoothing window on a 60s video)
-  const sigmaIdx = sampleCount * 0.032;
-  const radius = Math.max(4, Math.ceil(sigmaIdx * 3));
+  // Stronger zero-phase Gaussian kernel (sigma = 5.5% of total route progress)
+  // removes switchback sway and GPS micro-jitter while keeping the hiker comfortably framed.
+  const sigmaIdx = sampleCount * 0.055;
+  const radius = Math.max(8, Math.ceil(sigmaIdx * 3));
   const twoSigmaSq = 2 * sigmaIdx * sigmaIdx;
 
   // Precompute Gaussian weights
@@ -452,21 +453,36 @@ function getSmoothedCameraSamples(track: TrackData): Array<{ lon: number; lat: n
   return smoothed;
 }
 
+function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
 /** Sample smoothly damped camera center coordinates at normalized progress in [0, 1] */
 export function sampleSmoothedCameraCenter(
   track: TrackData,
   progress: number
 ): { lon: number; lat: number } {
   const samples = getSmoothedCameraSamples(track);
+  const lastIdx = samples.length - 1;
   const p = Math.max(0, Math.min(1, progress));
-  const exactIdx = p * (samples.length - 1);
-  const lo = Math.floor(exactIdx);
-  const hi = Math.min(samples.length - 1, lo + 1);
-  const t = exactIdx - lo;
+  const exactIdx = p * lastIdx;
+  const i1 = Math.floor(exactIdx);
+  const i0 = Math.max(0, i1 - 1);
+  const i2 = Math.min(lastIdx, i1 + 1);
+  const i3 = Math.min(lastIdx, i1 + 2);
+  const t = exactIdx - i1;
 
   return {
-    lon: samples[lo].lon + (samples[hi].lon - samples[lo].lon) * t,
-    lat: samples[lo].lat + (samples[hi].lat - samples[lo].lat) * t,
+    lon: catmullRom(samples[i0].lon, samples[i1].lon, samples[i2].lon, samples[i3].lon, t),
+    lat: catmullRom(samples[i0].lat, samples[i1].lat, samples[i2].lat, samples[i3].lat, t),
   };
 }
 

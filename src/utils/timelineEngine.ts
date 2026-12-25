@@ -117,9 +117,27 @@ function easeInCubic(t: number): number {
 }
 
 /**
+ * Gentle C1 trapezoidal ease on [0, 1] with ramp-in fraction `a` and ramp-out fraction `b`,
+ * so camera translation glides smoothly into and out of photo stops without abrupt braking.
+ */
+function easeTrapezoid(u: number, a: number, b: number): number {
+  const x = Math.max(0, Math.min(1, u));
+  if (a <= 0 && b <= 0) return x;
+  const v = 1 / (1 - 0.5 * (a + b));
+  if (a > 0 && x < a) {
+    return (0.5 * v * x * x) / a;
+  }
+  if (b > 0 && x > 1 - b) {
+    const rem = 1 - x;
+    return 1 - (0.5 * v * rem * rem) / b;
+  }
+  return 0.5 * v * a + v * (x - a);
+}
+
+/**
  * Evaluate exact 3D camera, trail point, and photo popup animation at `videoTimeSec`.
- * Steady 360° orbital pan maps cleanly onto normalized trail progress so finishing
- * the hike completes exactly one smooth 360° orbit (or configured `orbitTurns`).
+ * Steady 360° orbital pan runs continuously over total video time so the 3D mountain
+ * keeps orbiting smoothly even while photo cards pop up.
  */
 export function evaluateTimelineFrame(
   videoTimeSec: number,
@@ -130,13 +148,15 @@ export function evaluateTimelineFrame(
   const { segments, effectiveTotalSec } = buildTimelineSegments(includedPhotos, config);
   const clampedTime = Math.max(0, Math.min(effectiveTotalSec, videoTimeSec));
 
-  let matchedSeg = segments[segments.length - 1];
-  for (const seg of segments) {
+  let matchedIdx = segments.length - 1;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
     if (clampedTime >= seg.startSec && clampedTime <= seg.endSec) {
-      matchedSeg = seg;
+      matchedIdx = i;
       break;
     }
   }
+  const matchedSeg = segments[matchedIdx];
 
   let trackProgress = 0;
   let activePhoto: ActivePhotoState | null = null;
@@ -144,8 +164,12 @@ export function evaluateTimelineFrame(
   if (matchedSeg.type === 'move') {
     const span = Math.max(1e-6, matchedSeg.endSec - matchedSeg.startSec);
     const localT = (clampedTime - matchedSeg.startSec) / span;
+    const prevIsPhoto = matchedIdx > 0 && segments[matchedIdx - 1].type === 'photo';
+    const nextIsPhoto = matchedIdx < segments.length - 1 && segments[matchedIdx + 1].type === 'photo';
+    const rampFrac = Math.min(0.28, 0.45 / span);
+    const easedT = easeTrapezoid(localT, prevIsPhoto ? rampFrac : 0, nextIsPhoto ? rampFrac : 0);
     trackProgress =
-      matchedSeg.startProgress + (matchedSeg.endProgress - matchedSeg.startProgress) * localT;
+      matchedSeg.startProgress + (matchedSeg.endProgress - matchedSeg.startProgress) * easedT;
   } else if (matchedSeg.type === 'photo' && matchedSeg.photo) {
     trackProgress = matchedSeg.startProgress;
     const durationSec = Math.max(0.5, matchedSeg.endSec - matchedSeg.startSec);
@@ -184,8 +208,9 @@ export function evaluateTimelineFrame(
   const point = sampleTrackAtProgress(track, trackProgress);
   const camCenter = sampleSmoothedCameraCenter(track, trackProgress);
 
-  // Smooth, steady orbital camera bearing: completes exact 360° * orbitTurns over the route
-  const bearing = (config.startBearing + trackProgress * 360 * config.orbitTurns) % 360;
+  // Continuous steady orbital camera rotation across the entire video (including photo popups)
+  const timeProgress = effectiveTotalSec > 0 ? clampedTime / effectiveTotalSec : 0;
+  const bearing = (config.startBearing + timeProgress * 360 * config.orbitTurns) % 360;
 
   return {
     videoTimeSec: clampedTime,
