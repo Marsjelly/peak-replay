@@ -11,6 +11,7 @@ import {
   setWorkerUrl,
   type GeoJSONSource,
   type MapMouseEvent,
+  type MapSourceDataEvent,
 } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Mountain, AlertTriangle, Crosshair } from 'lucide-react';
@@ -22,7 +23,7 @@ import type {
   TrackData,
 } from '../types/trail';
 import { createTerrainStyle } from '../utils/mapStyle';
-import { buildTrackLineSlice } from '../utils/gpxParser';
+import { buildTrackLineSlice, sampleSmoothedCameraCenter } from '../utils/gpxParser';
 import { drawVideoOverlays, type ProjectedLandmark } from '../utils/canvasCompositor';
 import { evaluateTimelineFrame } from '../utils/timelineEngine';
 import { createDeterministicMp4Encoder } from '../utils/videoEncoder';
@@ -79,58 +80,40 @@ function makeActiveRouteGeoJson(track: TrackData, progress: number) {
   };
 }
 
-/**
- * Textbook MapLibre offline synchronization:
- * Must be armed BEFORE calling jumpTo/setData + triggerRepaint, and NEVER short-circuits on
- * stale `areTilesLoaded()` from the previous frame. Fires `onIdlePainted` synchronously inside
- * MapLibre's `idle` event—guaranteed right after `_render()` completes with ALL DEM tiles,
- * satellite/topo tiles, 3D RTT draped textures (`needsFollowUpFrame === false`), and GeoJSON
- * trail updates 100% finished.
- */
-function armTrueIdleCapture<T>(
+/** Wait briefly for GeoJSON worker update on trail-active to finish uploading to GPU */
+function waitForSourceSync(
   map: MapLibreMap,
-  timeoutMs: number,
-  signal: AbortSignal | undefined,
-  onIdlePainted: () => T
-): Promise<T> {
+  sourceId: string,
+  signal?: AbortSignal
+): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException('Export cancelled', 'AbortError'));
       return;
     }
     let done = false;
-    const finish = (capturedViaIdle: boolean) => {
+    const finish = () => {
       if (done) return;
       done = true;
       window.clearTimeout(timer);
-      map.off('idle', onIdle);
+      map.off('sourcedata', onSourceData);
       signal?.removeEventListener('abort', onAbort);
-      if (capturedViaIdle) {
-        resolve(onIdlePainted());
-      } else {
-        // Fallback timeout: ensure one fresh synchronous render capture so canvas is never blank
-        let fallbackDone = false;
-        const captureFallback = () => {
-          if (fallbackDone) return;
-          fallbackDone = true;
-          map.off('render', captureFallback);
-          resolve(onIdlePainted());
-        };
-        map.once('render', captureFallback);
-        map.triggerRepaint();
-        window.setTimeout(captureFallback, 120);
+      resolve();
+    };
+    const onSourceData = (e: MapSourceDataEvent) => {
+      if (e.sourceId === sourceId && e.isSourceLoaded) {
+        finish();
       }
     };
-    const onIdle = () => finish(true);
     const onAbort = () => {
       if (done) return;
       done = true;
       window.clearTimeout(timer);
-      map.off('idle', onIdle);
+      map.off('sourcedata', onSourceData);
       reject(new DOMException('Export cancelled', 'AbortError'));
     };
-    const timer = window.setTimeout(() => finish(false), timeoutMs);
-    map.once('idle', onIdle);
+    const timer = window.setTimeout(finish, 90);
+    map.on('sourcedata', onSourceData);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -168,6 +151,42 @@ function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
       window.clearTimeout(timer);
       reject(new DOMException('Export cancelled', 'AbortError'));
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitForMapSettled(map: MapLibreMap, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Export cancelled', 'AbortError'));
+      return;
+    }
+    if (map.loaded() && map.areTilesLoaded()) {
+      resolve();
+      return;
+    }
+    let finished = false;
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(timer);
+      map.off('idle', onIdle);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onIdle = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Export cancelled', 'AbortError'));
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve();
+    }, timeoutMs);
+
+    map.once('idle', onIdle);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -500,9 +519,6 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
         pitch: initialCfg.cameraPitch,
         bearing: initialFrame.bearing,
         maxPitch: 75,
-        fadeDuration: 0,
-        maxTileCacheSize: mobileSafari ? 180 : 450,
-        maxTileCacheZoomLevels: mobileSafari ? 6 : 10,
         attributionControl: false,
         interactive: false,
         pixelRatio:
@@ -694,25 +710,33 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           }
 
           try {
-            // Phase 1: Settle frame 0 cleanly (no brute-force multi-point pre-warming needed because
-            // every exported frame now strictly waits for MapLibre's true `idle` state!)
-            onProgress({
-              phase: 'warming',
-              progress: 0.5,
-              detail: '正在準備起點 3D 地形與高解析度畫布…',
-            });
+            // Phase 1: Thoroughly pre-warm tiles at 8 orbital viewpoints along the route
+            const warmCount = 8;
+            for (let i = 0; i < warmCount; i++) {
+              if (signal.aborted) {
+                throw new DOMException('Export cancelled', 'AbortError');
+              }
+              const p = i / (warmCount - 1);
+              const camPt = sampleSmoothedCameraCenter(curTrack, p);
+              const bearing = (curCfg.startBearing + p * 360 * curCfg.orbitTurns) % 360;
+              onProgress({
+                phase: 'warming',
+                progress: (i + 1) / warmCount,
+                detail: `預載沿途 3D 地形與衛星圖磚 (${i + 1}/${warmCount})`,
+              });
+              map.jumpTo({
+                center: [camPt.lon, camPt.lat],
+                zoom: curCfg.cameraZoom,
+                pitch: curCfg.cameraPitch,
+                bearing,
+              });
+              await waitForMapSettled(map, 1600, signal);
+            }
 
+            // Reset to t = 0 and wait for first frame to settle completely
             const firstFrame = evaluateTimelineFrame(0, curTrack, includedPhotos, curCfg);
-            const initIdlePromise = armTrueIdleCapture(map, 5000, signal, () => {});
             applyFrameToMap(map, firstFrame, curCfg);
-            map.triggerRepaint();
-            await initIdlePromise;
-
-            onProgress({
-              phase: 'warming',
-              progress: 1,
-              detail: '起點地形就緒，開始逐幀算圖…',
-            });
+            await waitForMapSettled(map, 2000, signal);
 
             // Composite offscreen canvas at exact 9:16 resolution
             const recordCanvas = document.createElement('canvas');
@@ -723,55 +747,15 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               throw new Error('瀏覽器無法建立 2D 合成畫布。');
             }
 
-            // Snapshot buffer for static photo-pause segments (reuses exact idle 3D frame cleanly)
-            const mapSnapshotCanvas = document.createElement('canvas');
-            mapSnapshotCanvas.width = exportW;
-            mapSnapshotCanvas.height = exportH;
-            const snapCtx = mapSnapshotCanvas.getContext('2d', { alpha: false });
-
             const totalDurationSec = firstFrame.totalDurationSec;
             const totalFrames = Math.max(1, Math.ceil(totalDurationSec * fps));
 
-            const snapshotCurrentMap = () => {
-              if (!snapCtx) return;
+            const renderCompositeFrame = (evalFrame: TimelineFrameState) => {
               const glCanvas = map.getCanvas();
-              snapCtx.fillStyle = '#0d1520';
-              snapCtx.fillRect(0, 0, exportW, exportH);
-              snapCtx.drawImage(
-                glCanvas,
-                0,
-                0,
-                glCanvas.width,
-                glCanvas.height,
-                0,
-                0,
-                exportW,
-                exportH
-              );
-            };
+              rCtx.fillStyle = '#0d1520';
+              rCtx.fillRect(0, 0, exportW, exportH);
+              rCtx.drawImage(glCanvas, 0, 0, glCanvas.width, glCanvas.height, 0, 0, exportW, exportH);
 
-            const composeFrameFromSnapshot = (
-              evalFrame: TimelineFrameState,
-              projectedLandmarks: ProjectedLandmark[],
-              hikerScreenPos: { x: number; y: number } | null,
-              activePhotoScreenPos: { x: number; y: number } | null
-            ) => {
-              rCtx.drawImage(mapSnapshotCanvas, 0, 0);
-              drawVideoOverlays({
-                ctx: rCtx,
-                width: exportW,
-                height: exportH,
-                track: curTrack,
-                frame: evalFrame,
-                config: curCfg,
-                projectedLandmarks,
-                hikerScreenPos,
-                activePhotoScreenPos,
-              });
-            };
-
-            const captureLiveMapAndCompose = (evalFrame: TimelineFrameState) => {
-              snapshotCurrentMap();
               const projectedLandmarks = projectLandmarksNormalized(map, curLandmarks);
               const hikerScreenPos = projectPointNormalized(
                 map,
@@ -785,16 +769,21 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                     evalFrame.activePhoto.photo.lat
                   )
                 : null;
-              composeFrameFromSnapshot(
-                evalFrame,
+
+              drawVideoOverlays({
+                ctx: rCtx,
+                width: exportW,
+                height: exportH,
+                track: curTrack,
+                frame: evalFrame,
+                config: curCfg,
                 projectedLandmarks,
                 hikerScreenPos,
-                activePhotoScreenPos
-              );
-              return { projectedLandmarks, hikerScreenPos, activePhotoScreenPos };
+                activePhotoScreenPos,
+              });
             };
 
-            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps, zero pop-in!)
+            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps, zero stutter!)
             const mp4Encoder = await createDeterministicMp4Encoder({
               width: exportW,
               height: exportH,
@@ -804,13 +793,6 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
 
             if (mp4Encoder) {
               try {
-                let cachedPhotoId: string | null = null;
-                let cachedPhotoProjections: {
-                  projectedLandmarks: ProjectedLandmark[];
-                  hikerScreenPos: { x: number; y: number } | null;
-                  activePhotoScreenPos: { x: number; y: number } | null;
-                } | null = null;
-
                 for (let frameIdx = 0; frameIdx <= totalFrames; frameIdx++) {
                   if (signal.aborted) {
                     mp4Encoder.abort();
@@ -820,42 +802,24 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                   const tSec = Math.min(totalDurationSec, frameIdx / fps);
                   const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
 
-                  const activePhotoId = evalFrame.activePhoto?.photo.id ?? null;
+                  // Move camera + slice walked trail cleanly up to hiker position
+                  const sourceSyncPromise =
+                    evalFrame.segmentType === 'move'
+                      ? waitForSourceSync(map, 'trail-active', signal)
+                      : Promise.resolve();
+                  applyFrameToMap(map, evalFrame, curCfg);
+                  await sourceSyncPromise;
 
-                  // During a stationary photo pause, reuse the already-settled 3D terrain snapshot
-                  // after frame 1 of that photo so the background never flickers and encodes super fast.
-                  if (
-                    evalFrame.segmentType === 'photo' &&
-                    activePhotoId !== null &&
-                    activePhotoId === cachedPhotoId &&
-                    cachedPhotoProjections
-                  ) {
-                    composeFrameFromSnapshot(
-                      evalFrame,
-                      cachedPhotoProjections.projectedLandmarks,
-                      cachedPhotoProjections.hikerScreenPos,
-                      cachedPhotoProjections.activePhotoScreenPos
-                    );
-                  } else {
-                    // Arm `idle` listener BEFORE mutating camera/trail so MapLibre is forced to
-                    // discover all newly visible DEM/satellite tiles, finish 3D RTT terrain baking,
-                    // and paint the complete frame before we capture it!
-                    const idlePromise = armTrueIdleCapture(map, 6000, signal, () =>
-                      captureLiveMapAndCompose(evalFrame)
-                    );
-
-                    applyFrameToMap(map, evalFrame, curCfg);
-                    map.triggerRepaint();
-                    const captured = await idlePromise;
-
-                    if (evalFrame.segmentType === 'photo' && activePhotoId) {
-                      cachedPhotoId = activePhotoId;
-                      cachedPhotoProjections = captured;
-                    } else {
-                      cachedPhotoId = null;
-                      cachedPhotoProjections = null;
-                    }
+                  // If a new tile entered view while orbiting, wait briefly before capturing
+                  if (!map.areTilesLoaded() && frameIdx % 3 === 0) {
+                    await waitForMapSettled(map, 220, signal);
                   }
+
+                  // Capture WebGL canvas synchronously inside MapLibre's render event
+                  // (Works reliably even when preserveDrawingBuffer is false on iPhone Safari!)
+                  await waitForNextRender(map, signal, () => {
+                    renderCompositeFrame(evalFrame);
+                  });
 
                   await mp4Encoder.addFrame(recordCanvas, frameIdx);
 
@@ -863,7 +827,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                     onProgress({
                       phase: 'recording',
                       progress: frameIdx / totalFrames,
-                      detail: `逐幀等待完整地形算圖 (${frameIdx}/${totalFrames} 幀 · ${tSec.toFixed(1)}s / ${totalDurationSec.toFixed(0)}s)`,
+                      detail: `逐幀精準算圖 MP4 (${frameIdx}/${totalFrames} 幀 · ${tSec.toFixed(1)}s / ${totalDurationSec.toFixed(0)}s)`,
                     });
                   }
                 }
@@ -920,7 +884,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
               applyFrameToMap(map, evalFrame, curCfg);
               await waitForNextRender(map, signal, () => {
-                captureLiveMapAndCompose(evalFrame);
+                renderCompositeFrame(evalFrame);
               });
 
               if (frameIdx % 4 === 0 || frameIdx === totalFrames) {
