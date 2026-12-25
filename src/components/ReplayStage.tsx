@@ -694,7 +694,8 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           }
 
           try {
-            // Phase 1: Settle frame 0 cleanly
+            // Phase 1: Settle frame 0 cleanly (no brute-force multi-point pre-warming needed because
+            // every exported frame now strictly waits for MapLibre's true `idle` state!)
             onProgress({
               phase: 'warming',
               progress: 0.5,
