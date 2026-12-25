@@ -9,6 +9,8 @@ import {
   Home,
   Navigation,
   X,
+  RotateCcw,
+  Check,
 } from 'lucide-react';
 import type {
   BasemapStyle,
@@ -31,6 +33,7 @@ interface MapCameraPanelProps {
   isPickingLandmark: boolean;
   pendingLandmark: PendingMapLandmark | null;
   onConfigChange: (patch: Partial<ReplayConfig>) => void;
+  onResetDefaults: () => void;
   onRefreshOsmLandmarks: () => void;
   onToggleLandmarkVisibility: (id: string) => void;
   onRenameLandmark: (id: string, name: string) => void;
@@ -61,6 +64,7 @@ export function MapCameraPanel({
   isPickingLandmark,
   pendingLandmark,
   onConfigChange,
+  onResetDefaults,
   onRefreshOsmLandmarks,
   onToggleLandmarkVisibility,
   onRenameLandmark,
@@ -72,6 +76,13 @@ export function MapCameraPanel({
   const [newName, setNewName] = useState('');
   const [newCategory, setNewCategory] = useState<LandmarkCategory>('peak');
   const [newEleText, setNewEleText] = useState('');
+  const [justReset, setJustReset] = useState(false);
+
+  const handleResetClick = () => {
+    onResetDefaults();
+    setJustReset(true);
+    window.setTimeout(() => setJustReset(false), 1600);
+  };
 
   const handleSavePending = (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,9 +101,32 @@ export function MapCameraPanel({
     <div className="space-y-6">
       {/* Basemap Selector */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[#E6EDF3]">3D 免費開源底圖</h2>
-          <span className="text-[11px] text-[#7D8C9C]">AWS DEM · Esri</span>
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-[#E6EDF3]">3D 免費開源底圖</h2>
+            <span className="text-[11px] text-[#7D8C9C]">AWS DEM · Esri</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleResetClick}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              justReset
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                : 'bg-[#12161B] text-[#CBD5E1] border-[#262E36] hover:border-amber-500/60 hover:text-[#F8FAFC]'
+            }`}
+          >
+            {justReset ? (
+              <>
+                <Check className="w-3.5 h-3.5" />
+                已恢復預設
+              </>
+            ) : (
+              <>
+                <RotateCcw className="w-3.5 h-3.5" />
+                鏡頭與地圖重設預設值
+              </>
+            )}
+          </button>
         </div>
 
         <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0E1114] border border-[#262E36]">

@@ -210,6 +210,28 @@ export default function App() {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handleResetMapCameraDefaults = useCallback(() => {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    const idealZoom = track.isDemo ? DEFAULT_CONFIG.cameraZoom : computeIdealZoom(track);
+    setConfig((prev) => ({
+      ...prev,
+      basemap: DEFAULT_CONFIG.basemap,
+      terrainExaggeration: DEFAULT_CONFIG.terrainExaggeration,
+      orbitTurns: DEFAULT_CONFIG.orbitTurns,
+      startBearing: DEFAULT_CONFIG.startBearing,
+      cameraPitch: DEFAULT_CONFIG.cameraPitch,
+      cameraZoom: idealZoom,
+      showTitleHud: DEFAULT_CONFIG.showTitleHud,
+      showStatsHud: DEFAULT_CONFIG.showStatsHud,
+      showLandmarks: DEFAULT_CONFIG.showLandmarks,
+      previewQuality: DEFAULT_CONFIG.previewQuality,
+    }));
+  }, [track]);
+
   const loadOsmLandmarksForTrack = useCallback(
     async (targetTrack: TrackData, baseWaypoints: LandmarkItem[] = []) => {
       setIsLoadingOsm(true);
@@ -596,6 +618,7 @@ export default function App() {
               isPickingLandmark={isPickingLandmark}
               pendingLandmark={pendingLandmark}
               onConfigChange={updateConfig}
+              onResetDefaults={handleResetMapCameraDefaults}
               onRefreshOsmLandmarks={() =>
                 void loadOsmLandmarksForTrack(
                   track,
