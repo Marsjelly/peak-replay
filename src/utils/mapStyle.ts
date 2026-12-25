@@ -19,14 +19,14 @@ export function createTerrainStyle(
       type: 'raster-dem',
       tiles: [AWS_TERRARIUM_URL],
       tileSize: 256,
-      maxzoom: 15,
+      maxzoom: 13,
       encoding: 'terrarium',
     },
     'aws-hillshade-dem': {
       type: 'raster-dem',
       tiles: [AWS_TERRARIUM_URL],
       tileSize: 256,
-      maxzoom: 15,
+      maxzoom: 13,
       encoding: 'terrarium',
     },
     'esri-satellite': {
@@ -62,6 +62,7 @@ export function createTerrainStyle(
       },
       paint: {
         'raster-opacity': 1,
+        'raster-fade-duration': 0,
         'raster-saturation': basemap === 'hybrid' ? -0.1 : 0.05,
         'raster-contrast': 0.08,
       },
@@ -75,6 +76,7 @@ export function createTerrainStyle(
       },
       paint: {
         'raster-opacity': basemap === 'hybrid' ? 0.42 : 1,
+        'raster-fade-duration': 0,
         'raster-contrast': basemap === 'topo' ? 0.08 : 0.12,
       },
     },
@@ -102,11 +104,11 @@ export function createTerrainStyle(
     },
     sky: {
       'sky-color': '#1a3250',
-      'sky-horizon-blend': 0.48,
-      'horizon-color': '#6e8ba8',
-      'horizon-fog-blend': 0.55,
-      'fog-color': '#1e2c3a',
-      'fog-ground-blend': 0.6,
+      'sky-horizon-blend': 0.58,
+      'horizon-color': '#7896b3',
+      'horizon-fog-blend': 0.72,
+      'fog-color': '#253545',
+      'fog-ground-blend': 0.62,
     },
   };
 }

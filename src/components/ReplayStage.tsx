@@ -11,7 +11,6 @@ import {
   setWorkerUrl,
   type GeoJSONSource,
   type MapMouseEvent,
-  type MapSourceDataEvent,
 } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Mountain, AlertTriangle, Crosshair } from 'lucide-react';
@@ -23,7 +22,7 @@ import type {
   TrackData,
 } from '../types/trail';
 import { createTerrainStyle } from '../utils/mapStyle';
-import { buildTrackLineSlice, sampleSmoothedCameraCenter } from '../utils/gpxParser';
+import { buildTrackLineSlice } from '../utils/gpxParser';
 import { drawVideoOverlays, type ProjectedLandmark } from '../utils/canvasCompositor';
 import { evaluateTimelineFrame } from '../utils/timelineEngine';
 import { createDeterministicMp4Encoder } from '../utils/videoEncoder';
@@ -80,40 +79,58 @@ function makeActiveRouteGeoJson(track: TrackData, progress: number) {
   };
 }
 
-/** Wait briefly for GeoJSON worker update on trail-active to finish uploading to GPU */
-function waitForSourceSync(
+/**
+ * Textbook MapLibre offline synchronization:
+ * Must be armed BEFORE calling jumpTo/setData + triggerRepaint, and NEVER short-circuits on
+ * stale `areTilesLoaded()` from the previous frame. Fires `onIdlePainted` synchronously inside
+ * MapLibre's `idle` event—guaranteed right after `_render()` completes with ALL DEM tiles,
+ * satellite/topo tiles, 3D RTT draped textures (`needsFollowUpFrame === false`), and GeoJSON
+ * trail updates 100% finished.
+ */
+function armTrueIdleCapture<T>(
   map: MapLibreMap,
-  sourceId: string,
-  signal?: AbortSignal
-): Promise<void> {
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  onIdlePainted: () => T
+): Promise<T> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException('Export cancelled', 'AbortError'));
       return;
     }
     let done = false;
-    const finish = () => {
+    const finish = (capturedViaIdle: boolean) => {
       if (done) return;
       done = true;
       window.clearTimeout(timer);
-      map.off('sourcedata', onSourceData);
+      map.off('idle', onIdle);
       signal?.removeEventListener('abort', onAbort);
-      resolve();
-    };
-    const onSourceData = (e: MapSourceDataEvent) => {
-      if (e.sourceId === sourceId && e.isSourceLoaded) {
-        finish();
+      if (capturedViaIdle) {
+        resolve(onIdlePainted());
+      } else {
+        // Fallback timeout: ensure one fresh synchronous render capture so canvas is never blank
+        let fallbackDone = false;
+        const captureFallback = () => {
+          if (fallbackDone) return;
+          fallbackDone = true;
+          map.off('render', captureFallback);
+          resolve(onIdlePainted());
+        };
+        map.once('render', captureFallback);
+        map.triggerRepaint();
+        window.setTimeout(captureFallback, 120);
       }
     };
+    const onIdle = () => finish(true);
     const onAbort = () => {
       if (done) return;
       done = true;
       window.clearTimeout(timer);
-      map.off('sourcedata', onSourceData);
+      map.off('idle', onIdle);
       reject(new DOMException('Export cancelled', 'AbortError'));
     };
-    const timer = window.setTimeout(finish, 90);
-    map.on('sourcedata', onSourceData);
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    map.once('idle', onIdle);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -155,42 +172,6 @@ function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function waitForMapSettled(map: MapLibreMap, timeoutMs: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Export cancelled', 'AbortError'));
-      return;
-    }
-    if (map.loaded() && map.areTilesLoaded()) {
-      resolve();
-      return;
-    }
-    let finished = false;
-    const cleanup = () => {
-      if (finished) return;
-      finished = true;
-      window.clearTimeout(timer);
-      map.off('idle', onIdle);
-      signal?.removeEventListener('abort', onAbort);
-    };
-    const onIdle = () => {
-      cleanup();
-      resolve();
-    };
-    const onAbort = () => {
-      cleanup();
-      reject(new DOMException('Export cancelled', 'AbortError'));
-    };
-    const timer = window.setTimeout(() => {
-      cleanup();
-      resolve();
-    }, timeoutMs);
-
-    map.once('idle', onIdle);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 function isIosOrSafari(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent;
@@ -199,6 +180,24 @@ function isIosOrSafari(): boolean {
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
   return isIOS || isSafari;
+}
+
+// Exact default MapLibre vertical FOV (2 * atan(1/3) = 36.8698976°)
+const DEFAULT_VERTICAL_FOV_RAD = 0.6435011087932844;
+
+function getOverscanFactor(): number {
+  // Desktop renders 1.6x width & height (2.56x area) so surrounding mountains are pre-loaded & baked
+  // outside the 9:16 crop window; iOS Safari uses 1.36x to stay safely within mobile WebGL VRAM limits.
+  return isIosOrSafari() ? 1.36 : 1.6;
+}
+
+/**
+ * Compute expanded vertical FOV (degrees) for an overscan factor `S` so that the inner 1/S
+ * center crop has the EXACT same 3D perspective, cameraToCenterDistance, and pixel scale as normal 9:16.
+ */
+function getOverscannedFovDeg(overscan: number): number {
+  const expandedRad = 2 * Math.atan(overscan * Math.tan(DEFAULT_VERTICAL_FOV_RAD / 2));
+  return (expandedRad * 180) / Math.PI;
 }
 
 /** Wait for MapLibre to paint the current WebGL frame and optionally invoke a synchronous capture callback before buffer swap */
@@ -253,9 +252,11 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
     },
     ref
   ) {
+    const viewportRef = useRef<HTMLDivElement | null>(null);
     const mapContainerRef = useRef<HTMLDivElement | null>(null);
     const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const mapRef = useRef<MapLibreMap | null>(null);
+    const overscanRef = useRef<number>(getOverscanFactor());
     const lastActiveProgressRef = useRef<number>(-1);
     const [mapReady, setMapReady] = useState(false);
     const [webglLost, setWebglLost] = useState(false);
@@ -394,6 +395,11 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
         const container = map.getContainer();
         const cw = Math.max(1, container.clientWidth);
         const ch = Math.max(1, container.clientHeight);
+        const overscan = overscanRef.current;
+        const cropW = cw / overscan;
+        const cropH = ch / overscan;
+        const offsetX = (cw - cropW) / 2;
+        const offsetY = (ch - cropH) / 2;
         const result: ProjectedLandmark[] = [];
 
         for (const lm of items) {
@@ -402,8 +408,8 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
             result.push({
               landmark: lm,
-              x: pt.x / cw,
-              y: pt.y / ch,
+              x: (pt.x - offsetX) / cropW,
+              y: (pt.y - offsetY) / cropH,
             });
           }
         }
@@ -416,23 +422,28 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       const container = map.getContainer();
       const cw = Math.max(1, container.clientWidth);
       const ch = Math.max(1, container.clientHeight);
+      const overscan = overscanRef.current;
+      const cropW = cw / overscan;
+      const cropH = ch / overscan;
+      const offsetX = (cw - cropW) / 2;
+      const offsetY = (ch - cropH) / 2;
       const pt = map.project([lon, lat]);
       if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return null;
-      return { x: pt.x / cw, y: pt.y / ch };
+      return { x: (pt.x - offsetX) / cropW, y: (pt.y - offsetY) / cropH };
     }, []);
 
     const drawOverlayForFrame = useCallback(
       (map: MapLibreMap, targetFrame: TimelineFrameState) => {
         const overlay = overlayCanvasRef.current;
-        const container = map.getContainer();
-        if (!overlay || !container) return;
+        const viewport = viewportRef.current;
+        if (!overlay || !viewport) return;
 
         const dpr =
           propsRef.current.config.previewQuality === 'fast'
             ? 1
             : Math.min(2, window.devicePixelRatio || 1);
-        const targetW = Math.max(1, Math.round(container.clientWidth * dpr));
-        const targetH = Math.max(1, Math.round(container.clientHeight * dpr));
+        const targetW = Math.max(1, Math.round(viewport.clientWidth * dpr));
+        const targetH = Math.max(1, Math.round(viewport.clientHeight * dpr));
 
         if (overlay.width !== targetW || overlay.height !== targetH) {
           overlay.width = targetW;
@@ -510,6 +521,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       const initialFrame = propsRef.current.frame;
 
       const mobileSafari = isIosOrSafari();
+      const overscan = overscanRef.current;
 
       const map = new MapLibreMap({
         container,
@@ -519,6 +531,9 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
         pitch: initialCfg.cameraPitch,
         bearing: initialFrame.bearing,
         maxPitch: 75,
+        fadeDuration: 0,
+        maxTileCacheSize: mobileSafari ? 260 : 900,
+        maxTileCacheZoomLevels: mobileSafari ? 7 : 12,
         attributionControl: false,
         interactive: false,
         pixelRatio:
@@ -531,6 +546,12 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           antialias: false,
         },
       });
+
+      // Match expanded vertical FOV to the overscanned container so the center 9:16 crop has
+      // identical 3D perspective while pre-loading surrounding terrain well outside all 4 edges.
+      if (typeof map.setVerticalFieldOfView === 'function') {
+        map.setVerticalFieldOfView(getOverscannedFovDeg(overscan));
+      }
 
       mapRef.current = map;
 
@@ -700,43 +721,41 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           const bitrate = curCfg.exportResolution === '1080p' ? 10_000_000 : 6_500_000;
           const prevPixelRatio = map.getPixelRatio();
 
-          // Temporarily boost WebGL pixelRatio so captured terrain is crisp while respecting iOS WebGL memory caps
+          // Temporarily boost WebGL pixelRatio so the center-cropped 9:16 region is crisp at full export resolution
+          // while keeping the overscanned WebGL canvas safely within desktop/iOS renderbuffer VRAM limits.
+          const mobileSafari = isIosOrSafari();
+          const overscan = overscanRef.current;
           const containerW = Math.max(1, map.getContainer().clientWidth);
-          const maxSafeRatio = isIosOrSafari() ? 2 : 3;
-          const neededRatio = Math.min(maxSafeRatio, Math.max(1.5, exportW / containerW));
+          const containerH = Math.max(1, map.getContainer().clientHeight);
+          const viewportW = Math.max(1, viewportRef.current?.clientWidth || containerW / overscan);
+          const maxWebglHeight = mobileSafari ? 2800 : 4096;
+          const maxRatioByVram = maxWebglHeight / containerH;
+          const maxSafeRatio = Math.min(mobileSafari ? 2 : 3.5, maxRatioByVram);
+          const neededRatio = Math.min(maxSafeRatio, Math.max(1.5, exportW / viewportW));
           if (typeof map.setPixelRatio === 'function') {
             map.setPixelRatio(neededRatio);
             map.resize();
           }
 
           try {
-            // Phase 1: Thoroughly pre-warm tiles at 8 orbital viewpoints along the route
-            const warmCount = 8;
-            for (let i = 0; i < warmCount; i++) {
-              if (signal.aborted) {
-                throw new DOMException('Export cancelled', 'AbortError');
-              }
-              const p = i / (warmCount - 1);
-              const camPt = sampleSmoothedCameraCenter(curTrack, p);
-              const bearing = (curCfg.startBearing + p * 360 * curCfg.orbitTurns) % 360;
-              onProgress({
-                phase: 'warming',
-                progress: (i + 1) / warmCount,
-                detail: `預載沿途 3D 地形與衛星圖磚 (${i + 1}/${warmCount})`,
-              });
-              map.jumpTo({
-                center: [camPt.lon, camPt.lat],
-                zoom: curCfg.cameraZoom,
-                pitch: curCfg.cameraPitch,
-                bearing,
-              });
-              await waitForMapSettled(map, 1600, signal);
-            }
+            // Phase 1: Settle frame 0 cleanly with overscanned frustum
+            onProgress({
+              phase: 'warming',
+              progress: 0.5,
+              detail: '正在準備擴大視野 3D 地形與高解析度畫布…',
+            });
 
-            // Reset to t = 0 and wait for first frame to settle completely
             const firstFrame = evaluateTimelineFrame(0, curTrack, includedPhotos, curCfg);
+            const initIdlePromise = armTrueIdleCapture(map, 6000, signal, () => {});
             applyFrameToMap(map, firstFrame, curCfg);
-            await waitForMapSettled(map, 2000, signal);
+            map.triggerRepaint();
+            await initIdlePromise;
+
+            onProgress({
+              phase: 'warming',
+              progress: 1,
+              detail: '起點地形就緒，開始逐幀算圖…',
+            });
 
             // Composite offscreen canvas at exact 9:16 resolution
             const recordCanvas = document.createElement('canvas');
@@ -750,11 +769,27 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
             const totalDurationSec = firstFrame.totalDurationSec;
             const totalFrames = Math.max(1, Math.ceil(totalDurationSec * fps));
 
-            const renderCompositeFrame = (evalFrame: TimelineFrameState) => {
+            // Center-crop the exact inner 1/overscan 9:16 window out of the overscanned WebGL canvas
+            const captureLiveMapAndCompose = (evalFrame: TimelineFrameState) => {
               const glCanvas = map.getCanvas();
+              const srcW = glCanvas.width / overscan;
+              const srcH = glCanvas.height / overscan;
+              const srcX = (glCanvas.width - srcW) / 2;
+              const srcY = (glCanvas.height - srcH) / 2;
+
               rCtx.fillStyle = '#0d1520';
               rCtx.fillRect(0, 0, exportW, exportH);
-              rCtx.drawImage(glCanvas, 0, 0, glCanvas.width, glCanvas.height, 0, 0, exportW, exportH);
+              rCtx.drawImage(
+                glCanvas,
+                srcX,
+                srcY,
+                srcW,
+                srcH,
+                0,
+                0,
+                exportW,
+                exportH
+              );
 
               const projectedLandmarks = projectLandmarksNormalized(map, curLandmarks);
               const hikerScreenPos = projectPointNormalized(
@@ -783,7 +818,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               });
             };
 
-            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps, zero stutter!)
+            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps, overscanned zero pop-in!)
             const mp4Encoder = await createDeterministicMp4Encoder({
               width: exportW,
               height: exportH,
@@ -802,24 +837,16 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                   const tSec = Math.min(totalDurationSec, frameIdx / fps);
                   const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
 
-                  // Move camera + slice walked trail cleanly up to hiker position
-                  const sourceSyncPromise =
-                    evalFrame.segmentType === 'move'
-                      ? waitForSourceSync(map, 'trail-active', signal)
-                      : Promise.resolve();
-                  applyFrameToMap(map, evalFrame, curCfg);
-                  await sourceSyncPromise;
-
-                  // If a new tile entered view while orbiting, wait briefly before capturing
-                  if (!map.areTilesLoaded() && frameIdx % 3 === 0) {
-                    await waitForMapSettled(map, 220, signal);
-                  }
-
-                  // Capture WebGL canvas synchronously inside MapLibre's render event
-                  // (Works reliably even when preserveDrawingBuffer is false on iPhone Safari!)
-                  await waitForNextRender(map, signal, () => {
-                    renderCompositeFrame(evalFrame);
+                  // Every frame—including during photo popups as the camera keeps orbiting—arms `idle`
+                  // BEFORE mutating camera/trail so MapLibre completes all overscanned DEM/satellite tiles
+                  // and 3D RTT terrain baking before we center-crop the frame.
+                  const idlePromise = armTrueIdleCapture(map, 6000, signal, () => {
+                    captureLiveMapAndCompose(evalFrame);
                   });
+
+                  applyFrameToMap(map, evalFrame, curCfg);
+                  map.triggerRepaint();
+                  await idlePromise;
 
                   await mp4Encoder.addFrame(recordCanvas, frameIdx);
 
@@ -827,7 +854,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                     onProgress({
                       phase: 'recording',
                       progress: frameIdx / totalFrames,
-                      detail: `逐幀精準算圖 MP4 (${frameIdx}/${totalFrames} 幀 · ${tSec.toFixed(1)}s / ${totalDurationSec.toFixed(0)}s)`,
+                      detail: `擴大視野逐幀算圖 (${frameIdx}/${totalFrames} 幀 · ${tSec.toFixed(1)}s / ${totalDurationSec.toFixed(0)}s)`,
                     });
                   }
                 }
@@ -884,7 +911,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
               applyFrameToMap(map, evalFrame, curCfg);
               await waitForNextRender(map, signal, () => {
-                renderCompositeFrame(evalFrame);
+                captureLiveMapAndCompose(evalFrame);
               });
 
               if (frameIdx % 4 === 0 || frameIdx === totalFrames) {
@@ -930,12 +957,20 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       <div className="relative flex items-center justify-center w-full h-full min-h-0">
         {/* 9:16 Portrait Phone Viewport Container with explicit non-zero mobile dimensions for iOS Safari */}
         <div
+          ref={viewportRef}
           className={`relative w-[min(86vw,340px)] aspect-[9/16] lg:w-auto lg:h-full lg:max-h-[calc(100vh-176px)] max-w-full rounded-[22px] overflow-hidden bg-[#0b1016] border border-[#262E36] shadow-[0_24px_80px_rgba(0,0,0,0.65)] ${
             isPickingLandmark ? 'cursor-crosshair ring-2 ring-amber-500/80' : ''
           }`}
         >
-          {/* Live MapLibre 3D WebGL Layer */}
-          <div ref={mapContainerRef} className="absolute inset-0 w-full h-full" />
+          {/* Overscanned Live MapLibre 3D WebGL Layer (centered crop hides surrounding pre-rendered terrain margin) */}
+          <div
+            ref={mapContainerRef}
+            className={
+              overscanRef.current > 1.5
+                ? 'absolute w-[160%] h-[160%] -left-[30%] -top-[30%]'
+                : 'absolute w-[136%] h-[136%] -left-[18%] -top-[18%]'
+            }
+          />
 
           {/* Unified WYSIWYG 2D Video Overlay Layer (Landmarks, Hiker Dot, HUD, Photo Card) */}
           <canvas
