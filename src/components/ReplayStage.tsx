@@ -182,24 +182,6 @@ function isIosOrSafari(): boolean {
   return isIOS || isSafari;
 }
 
-// Exact default MapLibre vertical FOV (2 * atan(1/3) = 36.8698976°)
-const DEFAULT_VERTICAL_FOV_RAD = 0.6435011087932844;
-
-function getOverscanFactor(): number {
-  // Desktop renders 1.6x width & height (2.56x area) so surrounding mountains are pre-loaded & baked
-  // outside the 9:16 crop window; iOS Safari uses 1.36x to stay safely within mobile WebGL VRAM limits.
-  return isIosOrSafari() ? 1.36 : 1.6;
-}
-
-/**
- * Compute expanded vertical FOV (degrees) for an overscan factor `S` so that the inner 1/S
- * center crop has the EXACT same 3D perspective, cameraToCenterDistance, and pixel scale as normal 9:16.
- */
-function getOverscannedFovDeg(overscan: number): number {
-  const expandedRad = 2 * Math.atan(overscan * Math.tan(DEFAULT_VERTICAL_FOV_RAD / 2));
-  return (expandedRad * 180) / Math.PI;
-}
-
 /** Wait for MapLibre to paint the current WebGL frame and optionally invoke a synchronous capture callback before buffer swap */
 function waitForNextRender(
   map: MapLibreMap,
@@ -252,11 +234,9 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
     },
     ref
   ) {
-    const viewportRef = useRef<HTMLDivElement | null>(null);
     const mapContainerRef = useRef<HTMLDivElement | null>(null);
     const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const mapRef = useRef<MapLibreMap | null>(null);
-    const overscanRef = useRef<number>(getOverscanFactor());
     const lastActiveProgressRef = useRef<number>(-1);
     const [mapReady, setMapReady] = useState(false);
     const [webglLost, setWebglLost] = useState(false);
@@ -395,11 +375,6 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
         const container = map.getContainer();
         const cw = Math.max(1, container.clientWidth);
         const ch = Math.max(1, container.clientHeight);
-        const overscan = overscanRef.current;
-        const cropW = cw / overscan;
-        const cropH = ch / overscan;
-        const offsetX = (cw - cropW) / 2;
-        const offsetY = (ch - cropH) / 2;
         const result: ProjectedLandmark[] = [];
 
         for (const lm of items) {
@@ -408,8 +383,8 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
             result.push({
               landmark: lm,
-              x: (pt.x - offsetX) / cropW,
-              y: (pt.y - offsetY) / cropH,
+              x: pt.x / cw,
+              y: pt.y / ch,
             });
           }
         }
@@ -422,28 +397,23 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       const container = map.getContainer();
       const cw = Math.max(1, container.clientWidth);
       const ch = Math.max(1, container.clientHeight);
-      const overscan = overscanRef.current;
-      const cropW = cw / overscan;
-      const cropH = ch / overscan;
-      const offsetX = (cw - cropW) / 2;
-      const offsetY = (ch - cropH) / 2;
       const pt = map.project([lon, lat]);
       if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return null;
-      return { x: (pt.x - offsetX) / cropW, y: (pt.y - offsetY) / cropH };
+      return { x: pt.x / cw, y: pt.y / ch };
     }, []);
 
     const drawOverlayForFrame = useCallback(
       (map: MapLibreMap, targetFrame: TimelineFrameState) => {
         const overlay = overlayCanvasRef.current;
-        const viewport = viewportRef.current;
-        if (!overlay || !viewport) return;
+        const container = map.getContainer();
+        if (!overlay || !container) return;
 
         const dpr =
           propsRef.current.config.previewQuality === 'fast'
             ? 1
             : Math.min(2, window.devicePixelRatio || 1);
-        const targetW = Math.max(1, Math.round(viewport.clientWidth * dpr));
-        const targetH = Math.max(1, Math.round(viewport.clientHeight * dpr));
+        const targetW = Math.max(1, Math.round(container.clientWidth * dpr));
+        const targetH = Math.max(1, Math.round(container.clientHeight * dpr));
 
         if (overlay.width !== targetW || overlay.height !== targetH) {
           overlay.width = targetW;
@@ -521,7 +491,6 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       const initialFrame = propsRef.current.frame;
 
       const mobileSafari = isIosOrSafari();
-      const overscan = overscanRef.current;
 
       const map = new MapLibreMap({
         container,
@@ -546,12 +515,6 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           antialias: false,
         },
       });
-
-      // Match expanded vertical FOV to the overscanned container so the center 9:16 crop has
-      // identical 3D perspective while pre-loading surrounding terrain well outside all 4 edges.
-      if (typeof map.setVerticalFieldOfView === 'function') {
-        map.setVerticalFieldOfView(getOverscannedFovDeg(overscan));
-      }
 
       mapRef.current = map;
 
@@ -721,28 +684,21 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           const bitrate = curCfg.exportResolution === '1080p' ? 10_000_000 : 6_500_000;
           const prevPixelRatio = map.getPixelRatio();
 
-          // Temporarily boost WebGL pixelRatio so the center-cropped 9:16 region is crisp at full export resolution
-          // while keeping the overscanned WebGL canvas safely within desktop/iOS renderbuffer VRAM limits.
-          const mobileSafari = isIosOrSafari();
-          const overscan = overscanRef.current;
+          // Temporarily boost WebGL pixelRatio so captured terrain is crisp while respecting iOS WebGL memory caps
           const containerW = Math.max(1, map.getContainer().clientWidth);
-          const containerH = Math.max(1, map.getContainer().clientHeight);
-          const viewportW = Math.max(1, viewportRef.current?.clientWidth || containerW / overscan);
-          const maxWebglHeight = mobileSafari ? 2800 : 4096;
-          const maxRatioByVram = maxWebglHeight / containerH;
-          const maxSafeRatio = Math.min(mobileSafari ? 2 : 3.5, maxRatioByVram);
-          const neededRatio = Math.min(maxSafeRatio, Math.max(1.5, exportW / viewportW));
+          const maxSafeRatio = isIosOrSafari() ? 2 : 3;
+          const neededRatio = Math.min(maxSafeRatio, Math.max(1.5, exportW / containerW));
           if (typeof map.setPixelRatio === 'function') {
             map.setPixelRatio(neededRatio);
             map.resize();
           }
 
           try {
-            // Phase 1: Settle frame 0 cleanly with overscanned frustum
+            // Phase 1: Settle frame 0 cleanly
             onProgress({
               phase: 'warming',
               progress: 0.5,
-              detail: '正在準備擴大視野 3D 地形與高解析度畫布…',
+              detail: '正在準備起點 3D 地形與高解析度畫布…',
             });
 
             const firstFrame = evaluateTimelineFrame(0, curTrack, includedPhotos, curCfg);
@@ -769,22 +725,16 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
             const totalDurationSec = firstFrame.totalDurationSec;
             const totalFrames = Math.max(1, Math.ceil(totalDurationSec * fps));
 
-            // Center-crop the exact inner 1/overscan 9:16 window out of the overscanned WebGL canvas
             const captureLiveMapAndCompose = (evalFrame: TimelineFrameState) => {
               const glCanvas = map.getCanvas();
-              const srcW = glCanvas.width / overscan;
-              const srcH = glCanvas.height / overscan;
-              const srcX = (glCanvas.width - srcW) / 2;
-              const srcY = (glCanvas.height - srcH) / 2;
-
               rCtx.fillStyle = '#0d1520';
               rCtx.fillRect(0, 0, exportW, exportH);
               rCtx.drawImage(
                 glCanvas,
-                srcX,
-                srcY,
-                srcW,
-                srcH,
+                0,
+                0,
+                glCanvas.width,
+                glCanvas.height,
                 0,
                 0,
                 exportW,
@@ -818,7 +768,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               });
             };
 
-            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps, overscanned zero pop-in!)
+            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps)
             const mp4Encoder = await createDeterministicMp4Encoder({
               width: exportW,
               height: exportH,
@@ -838,8 +788,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                   const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
 
                   // Every frame—including during photo popups as the camera keeps orbiting—arms `idle`
-                  // BEFORE mutating camera/trail so MapLibre completes all overscanned DEM/satellite tiles
-                  // and 3D RTT terrain baking before we center-crop the frame.
+                  // BEFORE mutating camera/trail so MapLibre completes DEM/satellite tiles and 3D RTT baking.
                   const idlePromise = armTrueIdleCapture(map, 6000, signal, () => {
                     captureLiveMapAndCompose(evalFrame);
                   });
@@ -854,7 +803,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                     onProgress({
                       phase: 'recording',
                       progress: frameIdx / totalFrames,
-                      detail: `擴大視野逐幀算圖 (${frameIdx}/${totalFrames} 幀 · ${tSec.toFixed(1)}s / ${totalDurationSec.toFixed(0)}s)`,
+                      detail: `逐幀等待完整地形算圖 (${frameIdx}/${totalFrames} 幀 · ${tSec.toFixed(1)}s / ${totalDurationSec.toFixed(0)}s)`,
                     });
                   }
                 }
@@ -957,20 +906,12 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       <div className="relative flex items-center justify-center w-full h-full min-h-0">
         {/* 9:16 Portrait Phone Viewport Container with explicit non-zero mobile dimensions for iOS Safari */}
         <div
-          ref={viewportRef}
           className={`relative w-[min(86vw,340px)] aspect-[9/16] lg:w-auto lg:h-full lg:max-h-[calc(100vh-176px)] max-w-full rounded-[22px] overflow-hidden bg-[#0b1016] border border-[#262E36] shadow-[0_24px_80px_rgba(0,0,0,0.65)] ${
             isPickingLandmark ? 'cursor-crosshair ring-2 ring-amber-500/80' : ''
           }`}
         >
-          {/* Overscanned Live MapLibre 3D WebGL Layer (centered crop hides surrounding pre-rendered terrain margin) */}
-          <div
-            ref={mapContainerRef}
-            className={
-              overscanRef.current > 1.5
-                ? 'absolute w-[160%] h-[160%] -left-[30%] -top-[30%]'
-                : 'absolute w-[136%] h-[136%] -left-[18%] -top-[18%]'
-            }
-          />
+          {/* Live MapLibre 3D WebGL Layer */}
+          <div ref={mapContainerRef} className="absolute inset-0 w-full h-full" />
 
           {/* Unified WYSIWYG 2D Video Overlay Layer (Landmarks, Hiker Dot, HUD, Photo Card) */}
           <canvas
