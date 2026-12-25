@@ -501,8 +501,8 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
         bearing: initialFrame.bearing,
         maxPitch: 75,
         fadeDuration: 0,
-        maxTileCacheSize: mobileSafari ? 260 : 900,
-        maxTileCacheZoomLevels: mobileSafari ? 7 : 12,
+        maxTileCacheSize: mobileSafari ? 180 : 450,
+        maxTileCacheZoomLevels: mobileSafari ? 6 : 10,
         attributionControl: false,
         interactive: false,
         pixelRatio:
@@ -702,7 +702,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
             });
 
             const firstFrame = evaluateTimelineFrame(0, curTrack, includedPhotos, curCfg);
-            const initIdlePromise = armTrueIdleCapture(map, 6000, signal, () => {});
+            const initIdlePromise = armTrueIdleCapture(map, 5000, signal, () => {});
             applyFrameToMap(map, firstFrame, curCfg);
             map.triggerRepaint();
             await initIdlePromise;
@@ -722,14 +722,21 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               throw new Error('瀏覽器無法建立 2D 合成畫布。');
             }
 
+            // Snapshot buffer for static photo-pause segments (reuses exact idle 3D frame cleanly)
+            const mapSnapshotCanvas = document.createElement('canvas');
+            mapSnapshotCanvas.width = exportW;
+            mapSnapshotCanvas.height = exportH;
+            const snapCtx = mapSnapshotCanvas.getContext('2d', { alpha: false });
+
             const totalDurationSec = firstFrame.totalDurationSec;
             const totalFrames = Math.max(1, Math.ceil(totalDurationSec * fps));
 
-            const captureLiveMapAndCompose = (evalFrame: TimelineFrameState) => {
+            const snapshotCurrentMap = () => {
+              if (!snapCtx) return;
               const glCanvas = map.getCanvas();
-              rCtx.fillStyle = '#0d1520';
-              rCtx.fillRect(0, 0, exportW, exportH);
-              rCtx.drawImage(
+              snapCtx.fillStyle = '#0d1520';
+              snapCtx.fillRect(0, 0, exportW, exportH);
+              snapCtx.drawImage(
                 glCanvas,
                 0,
                 0,
@@ -740,21 +747,15 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                 exportW,
                 exportH
               );
+            };
 
-              const projectedLandmarks = projectLandmarksNormalized(map, curLandmarks);
-              const hikerScreenPos = projectPointNormalized(
-                map,
-                evalFrame.point.lon,
-                evalFrame.point.lat
-              );
-              const activePhotoScreenPos = evalFrame.activePhoto
-                ? projectPointNormalized(
-                    map,
-                    evalFrame.activePhoto.photo.lon,
-                    evalFrame.activePhoto.photo.lat
-                  )
-                : null;
-
+            const composeFrameFromSnapshot = (
+              evalFrame: TimelineFrameState,
+              projectedLandmarks: ProjectedLandmark[],
+              hikerScreenPos: { x: number; y: number } | null,
+              activePhotoScreenPos: { x: number; y: number } | null
+            ) => {
+              rCtx.drawImage(mapSnapshotCanvas, 0, 0);
               drawVideoOverlays({
                 ctx: rCtx,
                 width: exportW,
@@ -768,7 +769,31 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
               });
             };
 
-            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps)
+            const captureLiveMapAndCompose = (evalFrame: TimelineFrameState) => {
+              snapshotCurrentMap();
+              const projectedLandmarks = projectLandmarksNormalized(map, curLandmarks);
+              const hikerScreenPos = projectPointNormalized(
+                map,
+                evalFrame.point.lon,
+                evalFrame.point.lat
+              );
+              const activePhotoScreenPos = evalFrame.activePhoto
+                ? projectPointNormalized(
+                    map,
+                    evalFrame.activePhoto.photo.lon,
+                    evalFrame.activePhoto.photo.lat
+                  )
+                : null;
+              composeFrameFromSnapshot(
+                evalFrame,
+                projectedLandmarks,
+                hikerScreenPos,
+                activePhotoScreenPos
+              );
+              return { projectedLandmarks, hikerScreenPos, activePhotoScreenPos };
+            };
+
+            // PRIMARY PATH: Offline deterministic WebCodecs H.264 + mp4-muxer (100% locked 30.00fps, zero pop-in!)
             const mp4Encoder = await createDeterministicMp4Encoder({
               width: exportW,
               height: exportH,
@@ -778,6 +803,13 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
 
             if (mp4Encoder) {
               try {
+                let cachedPhotoId: string | null = null;
+                let cachedPhotoProjections: {
+                  projectedLandmarks: ProjectedLandmark[];
+                  hikerScreenPos: { x: number; y: number } | null;
+                  activePhotoScreenPos: { x: number; y: number } | null;
+                } | null = null;
+
                 for (let frameIdx = 0; frameIdx <= totalFrames; frameIdx++) {
                   if (signal.aborted) {
                     mp4Encoder.abort();
@@ -787,15 +819,42 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                   const tSec = Math.min(totalDurationSec, frameIdx / fps);
                   const evalFrame = evaluateTimelineFrame(tSec, curTrack, includedPhotos, curCfg);
 
-                  // Every frame—including during photo popups as the camera keeps orbiting—arms `idle`
-                  // BEFORE mutating camera/trail so MapLibre completes DEM/satellite tiles and 3D RTT baking.
-                  const idlePromise = armTrueIdleCapture(map, 6000, signal, () => {
-                    captureLiveMapAndCompose(evalFrame);
-                  });
+                  const activePhotoId = evalFrame.activePhoto?.photo.id ?? null;
 
-                  applyFrameToMap(map, evalFrame, curCfg);
-                  map.triggerRepaint();
-                  await idlePromise;
+                  // During a stationary photo pause, reuse the already-settled 3D terrain snapshot
+                  // after frame 1 of that photo so the background never flickers and encodes super fast.
+                  if (
+                    evalFrame.segmentType === 'photo' &&
+                    activePhotoId !== null &&
+                    activePhotoId === cachedPhotoId &&
+                    cachedPhotoProjections
+                  ) {
+                    composeFrameFromSnapshot(
+                      evalFrame,
+                      cachedPhotoProjections.projectedLandmarks,
+                      cachedPhotoProjections.hikerScreenPos,
+                      cachedPhotoProjections.activePhotoScreenPos
+                    );
+                  } else {
+                    // Arm `idle` listener BEFORE mutating camera/trail so MapLibre is forced to
+                    // discover all newly visible DEM/satellite tiles, finish 3D RTT terrain baking,
+                    // and paint the complete frame before we capture it!
+                    const idlePromise = armTrueIdleCapture(map, 6000, signal, () =>
+                      captureLiveMapAndCompose(evalFrame)
+                    );
+
+                    applyFrameToMap(map, evalFrame, curCfg);
+                    map.triggerRepaint();
+                    const captured = await idlePromise;
+
+                    if (evalFrame.segmentType === 'photo' && activePhotoId) {
+                      cachedPhotoId = activePhotoId;
+                      cachedPhotoProjections = captured;
+                    } else {
+                      cachedPhotoId = null;
+                      cachedPhotoProjections = null;
+                    }
+                  }
 
                   await mp4Encoder.addFrame(recordCanvas, frameIdx);
 

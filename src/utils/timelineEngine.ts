@@ -184,10 +184,8 @@ export function evaluateTimelineFrame(
   const point = sampleTrackAtProgress(track, trackProgress);
   const camCenter = sampleSmoothedCameraCenter(track, trackProgress);
 
-  // Continuous steady orbital rotation throughout the entire video—including during photo popups—
-  // so the 3D mountain keeps slowly orbiting behind the photo card instead of abruptly freezing.
-  const timeProgress = effectiveTotalSec > 0 ? clampedTime / effectiveTotalSec : 0;
-  const bearing = (config.startBearing + timeProgress * 360 * config.orbitTurns) % 360;
+  // Smooth, steady orbital camera bearing: completes exact 360° * orbitTurns over the route
+  const bearing = (config.startBearing + trackProgress * 360 * config.orbitTurns) % 360;
 
   return {
     videoTimeSec: clampedTime,
