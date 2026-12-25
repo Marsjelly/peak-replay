@@ -7,7 +7,7 @@ import type {
   TimelineSegment,
   TrackData,
 } from '../types/trail';
-import { sampleTrackAtProgress } from './gpxParser';
+import { sampleSmoothedCameraCenter, sampleTrackAtProgress } from './gpxParser';
 
 export function computeTimeBudget(
   photos: PhotoItem[],
@@ -182,6 +182,7 @@ export function evaluateTimelineFrame(
   }
 
   const point = sampleTrackAtProgress(track, trackProgress);
+  const camCenter = sampleSmoothedCameraCenter(track, trackProgress);
 
   // Smooth, steady orbital camera bearing: completes exact 360° * orbitTurns over the route
   const bearing = (config.startBearing + trackProgress * 360 * config.orbitTurns) % 360;
@@ -191,6 +192,8 @@ export function evaluateTimelineFrame(
     totalDurationSec: effectiveTotalSec,
     trackProgress,
     point,
+    cameraLon: camCenter.lon,
+    cameraLat: camCenter.lat,
     bearing,
     segmentType: matchedSeg.type,
     activePhoto,

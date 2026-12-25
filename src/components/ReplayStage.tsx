@@ -23,7 +23,7 @@ import type {
   TrackData,
 } from '../types/trail';
 import { createTerrainStyle } from '../utils/mapStyle';
-import { buildTrackLineSlice, sampleTrackAtProgress } from '../utils/gpxParser';
+import { buildTrackLineSlice, sampleSmoothedCameraCenter } from '../utils/gpxParser';
 import { drawVideoOverlays, type ProjectedLandmark } from '../utils/canvasCompositor';
 import { evaluateTimelineFrame } from '../utils/timelineEngine';
 import { createDeterministicMp4Encoder } from '../utils/videoEncoder';
@@ -488,9 +488,9 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
           }
         }
 
-        // Smooth camera tracking with steady orbital rotation
+        // Smooth camera tracking along Gaussian-damped drone path (eliminates GPS/switchback shake)
         map.jumpTo({
-          center: [targetFrame.point.lon, targetFrame.point.lat],
+          center: [targetFrame.cameraLon, targetFrame.cameraLat],
           zoom: cfg.cameraZoom,
           pitch: cfg.cameraPitch,
           bearing: targetFrame.bearing,
@@ -514,7 +514,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
       const map = new MapLibreMap({
         container,
         style: createTerrainStyle(initialCfg.basemap, initialCfg.terrainExaggeration),
-        center: [initialFrame.point.lon, initialFrame.point.lat],
+        center: [initialFrame.cameraLon, initialFrame.cameraLat],
         zoom: initialCfg.cameraZoom,
         pitch: initialCfg.cameraPitch,
         bearing: initialFrame.bearing,
@@ -717,7 +717,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                 throw new DOMException('Export cancelled', 'AbortError');
               }
               const p = i / (warmCount - 1);
-              const pt = sampleTrackAtProgress(curTrack, p);
+              const camPt = sampleSmoothedCameraCenter(curTrack, p);
               const bearing = (curCfg.startBearing + p * 360 * curCfg.orbitTurns) % 360;
               onProgress({
                 phase: 'warming',
@@ -725,7 +725,7 @@ export const ReplayStage = forwardRef<ReplayStageHandle, ReplayStageProps>(
                 detail: `預載沿途 3D 地形與衛星圖磚 (${i + 1}/${warmCount})`,
               });
               map.jumpTo({
-                center: [pt.lon, pt.lat],
+                center: [camPt.lon, camPt.lat],
                 zoom: curCfg.cameraZoom,
                 pitch: curCfg.cameraPitch,
                 bearing,

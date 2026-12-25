@@ -398,3 +398,75 @@ export function computeIdealZoom(track: TrackData): number {
   if (span < 0.14) return 12.4;
   return 11.7;
 }
+
+const smoothedCameraCache = new WeakMap<TrackData, Array<{ lon: number; lat: number }>>();
+
+/**
+ * Builds a deterministic zero-phase Gaussian-smoothed camera path in normalized progress space.
+ * Smooths out GPS jitter, switchbacks, and sharp micro-turns so the camera glides like a
+ * stabilized aerial drone while the hiker dot and trail remain 100% faithful to the GPX track.
+ */
+function getSmoothedCameraSamples(track: TrackData): Array<{ lon: number; lat: number }> {
+  const cached = smoothedCameraCache.get(track);
+  if (cached) return cached;
+
+  const sampleCount = 400;
+  const raw: Array<{ lon: number; lat: number }> = new Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    const p = i / (sampleCount - 1);
+    const pt = sampleTrackAtProgress(track, p);
+    raw[i] = { lon: pt.lon, lat: pt.lat };
+  }
+
+  // Gaussian kernel with sigma = 3.2% of total route progress (~2s visual smoothing window on a 60s video)
+  const sigmaIdx = sampleCount * 0.032;
+  const radius = Math.max(4, Math.ceil(sigmaIdx * 3));
+  const twoSigmaSq = 2 * sigmaIdx * sigmaIdx;
+
+  // Precompute Gaussian weights
+  const kernel = new Float64Array(radius * 2 + 1);
+  for (let k = -radius; k <= radius; k++) {
+    kernel[k + radius] = Math.exp(-(k * k) / twoSigmaSq);
+  }
+
+  const smoothed: Array<{ lon: number; lat: number }> = new Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    let sumLon = 0;
+    let sumLat = 0;
+    let sumW = 0;
+    for (let k = -radius; k <= radius; k++) {
+      // Clamp indices at start/end so start and finish remain naturally framed without pulling inward
+      const idx = Math.max(0, Math.min(sampleCount - 1, i + k));
+      const w = kernel[k + radius];
+      sumLon += raw[idx].lon * w;
+      sumLat += raw[idx].lat * w;
+      sumW += w;
+    }
+    smoothed[i] = {
+      lon: sumLon / sumW,
+      lat: sumLat / sumW,
+    };
+  }
+
+  smoothedCameraCache.set(track, smoothed);
+  return smoothed;
+}
+
+/** Sample smoothly damped camera center coordinates at normalized progress in [0, 1] */
+export function sampleSmoothedCameraCenter(
+  track: TrackData,
+  progress: number
+): { lon: number; lat: number } {
+  const samples = getSmoothedCameraSamples(track);
+  const p = Math.max(0, Math.min(1, progress));
+  const exactIdx = p * (samples.length - 1);
+  const lo = Math.floor(exactIdx);
+  const hi = Math.min(samples.length - 1, lo + 1);
+  const t = exactIdx - lo;
+
+  return {
+    lon: samples[lo].lon + (samples[hi].lon - samples[lo].lon) * t,
+    lat: samples[lo].lat + (samples[hi].lat - samples[lo].lat) * t,
+  };
+}
+

@@ -134,6 +134,9 @@ export interface TimelineFrameState {
   totalDurationSec: number;
   trackProgress: number;
   point: TrackPoint;
+  /** Zero-phase Gaussian smoothed camera focus coordinates to prevent GPS/switchback jitter */
+  cameraLon: number;
+  cameraLat: number;
   bearing: number;
   segmentType: 'move' | 'photo';
   activePhoto: ActivePhotoState | null;
