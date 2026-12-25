@@ -21,6 +21,7 @@ import {
   computeTimeBudget,
   evaluateTimelineFrame,
 } from './utils/timelineEngine';
+import { acquireScreenWakeLock } from './utils/wakeLock';
 import {
   ReplayStage,
   type ExportProgressInfo,
@@ -437,6 +438,9 @@ export default function App() {
 
   const handleStartExport = useCallback(async () => {
     if (!stageRef.current) return;
+    // Keep iPhone / mobile screens awake during export (must be called within the click gesture)
+    const wakeLock = acquireScreenWakeLock();
+
     setIsPlaying(false);
     setIsExporting(true);
     setExportError(null);
@@ -470,6 +474,7 @@ export default function App() {
         setExportError(err instanceof Error ? err.message : '影片錄製失敗，請重試。');
       }
     } finally {
+      await wakeLock.release();
       setIsExporting(false);
       exportAbortRef.current = null;
     }
